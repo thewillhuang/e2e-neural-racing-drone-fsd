@@ -1,0 +1,124 @@
+# CI workflow for E2E Neural Racing Drone FSD
+#
+# Runs on every push and pull request to main:
+#   1. Lint — flake8, black --check, isort --check
+#   2. Test — pytest unit tests
+#   3. Model validation — checkpoint checksum + shape conformance
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.10"
+
+jobs:
+  lint:
+    name: Lint (flake8 + black + isort)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install linting dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install flake8 black isort
+
+      - name: Check formatting with Black
+        run: black --check --diff .
+
+      - name: Check import sorting with isort
+        run: isort --check --diff .
+
+      - name: Lint with flake8
+        run: flake8 . --count --select=E9,F7,F8,W5 --show-source --statistics
+
+  test:
+    name: Unit Tests (pytest)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-cov
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+
+      - name: Run unit tests
+        run: pytest tests/ -v --cov=./ --cov-report=xml --cov-report=term
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          fail_ci_if_error: false
+
+  model-validation:
+    name: Model Validation
+    runs-on: ubuntu-22.04
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest pyyaml
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Checkpoint checksum validation
+        run: |
+          if [ -f model/checkpoints/checksums.txt ]; then
+            echo "Validating checkpoint checksums..."
+            while IFS= read -r line; do
+              expected_hash=$(echo "$line" | cut -d' ' -f1)
+              filepath=$(echo "$line" | cut -d' ' -f2)
+              if [ -f "$filepath" ]; then
+                actual_hash=$(sha256sum "$filepath" | cut -d' ' -f1)
+                if [ "$expected_hash" != "$actual_hash" ]; then
+                  echo "CHECKSUM MISMATCH: $filepath"
+                  echo "  Expected: $expected_hash"
+                  echo "  Actual:   $actual_hash"
+                  exit 1
+                else
+                  echo "OK: $filepath"
+                fi
+              else
+                echo "SKIP (not present): $filepath"
+              fi
+            done < model/checkpoints/checksums.txt
+          else
+            echo "No checksums.txt found — skipping checksum validation"
+          fi
+        shell: bash
+
+      - name: Shape conformance tests
+        run: |
+          if [ -f tests/test_models/test_shapes.py ]; then
+            python -m pytest tests/test_models/test_shapes.py -v
+          else
+            echo "No shape conformance tests found — skipping"
+          fi
+        shell: bash
